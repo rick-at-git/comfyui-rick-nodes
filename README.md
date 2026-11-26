@@ -20,11 +20,11 @@ A custom node pack for ComfyUI designed to protect your generated images and vid
    ```
 2. Clone this repository:
    ```bash
-   git clone https://github.com<your-username>/ComfyUI-Rick-Nodes.git
+   git clone https://github.com/rick-at-git/comfyui-rick-nodes.git
    ```
 3. Install the required dependency (`cryptography`):
    ```bash
-   cd ComfyUI-Rick-Nodes
+   cd comfyui-rick-nodes
    pip install -r requirements.txt
    ```
    *(Note: If you use the ComfyUI Windows Portable version, run `..\..\..\python_embeded\python.exe -m pip install -r requirements.txt` instead.)*
