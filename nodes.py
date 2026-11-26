@@ -1,0 +1,425 @@
+import os
+import sys
+import json
+import struct
+from pathlib import Path
+from cryptography.hazmat.primitives import serialization, hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+import logging
+_LOG = logging.getLogger("comfyui-rick-nodes")
+
+from comfy_api.latest import io, Input, Types
+import folder_paths
+from comfy.cli_args import args
+import io as py_io
+
+def make_AES_256_GCM_keys(output_dir: str | Path = ".") -> None:
+    # 確保目標資料夾存在（若不存在則自動建立）
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    # 1. 產生 2048-bit RSA 私鑰
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    # 2. 匯出私鑰 (請妥善保存在自己電腦)
+    private_key_path = out_path / "private_key.pem"
+    private_key_path.write_bytes(
+        private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption() # 也可改用 BestAvailableEncryption(b"密碼") 多加一層保護
+        )
+    )
+
+    # 3. 匯出公鑰 (這把可以放心放到雲端伺服器上)
+    public_key = private_key.public_key()
+    public_key_path = out_path / "public_key.pem"
+    public_key_path.write_bytes(
+        public_key.public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+
+    _LOG.info(f'=== 金鑰對產生完成，已儲存至：{out_path.resolve()}')
+    return None
+def encrypt_data_with_public_key(raw_bytes: bytes, original_filename: str, public_key_path: str, output_path: str):
+    # 1. 讀取公鑰
+    with open(public_key_path, "rb") as f:
+        public_key = serialization.load_pem_public_key(f.read())
+
+    # 2. 產生一把全新的隨機 AES-256 金鑰 (32 bytes) 與隨機數 Nonce (12 bytes)
+    aes_key = AESGCM.generate_key(bit_length=256)
+    nonce = os.urandom(12)
+
+    # 3. 將原始檔名也一起打包進機密資料中（達到「隱藏檔名」的效果）
+    header_info = json.dumps({"filename": original_filename}).encode("utf-8")
+    # 格式：[檔名長度(4 bytes)] + [檔名內容] + [影片二進位資料]
+    payload = struct.pack(">I", len(header_info)) + header_info + raw_bytes
+
+    # 4. 使用 AES-256-GCM 高速加密整份資料
+    aesgcm = AESGCM(aes_key)
+    encrypted_payload = aesgcm.encrypt(nonce, payload, None)
+
+    # 5. 使用「公鑰」把這把隨機 AES 金鑰鎖起來
+    encrypted_aes_key = public_key.encrypt(
+        aes_key,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+
+    # 6. 寫入最終加密檔案：[加密金鑰長度(4 bytes)] + [加密後的AES金鑰] + [Nonce(12 bytes)] + [加密後的影片資料]
+    with open(output_path, "wb") as f:
+        f.write(struct.pack(">I", len(encrypted_aes_key)))
+        f.write(encrypted_aes_key)
+        f.write(nonce)
+        f.write(encrypted_payload)
+    return None
+def decrypt_file_with_private_key(enc_file_path: str, private_key_path: str, output_dir: str = "."):
+    # 1. 讀取私鑰
+    if not os.path.exists(private_key_path):
+        raise FileNotFoundError(f'private_key_path:{private_key_path} is not valid')
+    with open(private_key_path, "rb") as f:
+        private_key = serialization.load_pem_private_key(f.read(), password=None)
+
+    # 2. 讀取加密檔案結構
+    with open(enc_file_path, "rb") as f:
+        key_len = struct.unpack(">I", f.read(4))[0]
+        encrypted_aes_key = f.read(key_len)
+        nonce = f.read(12)
+        encrypted_payload = f.read()
+
+    # 3. 用私鑰解開 AES 金鑰
+    aes_key = private_key.decrypt(
+        encrypted_aes_key,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+
+    # 4. 用 AES 金鑰解密還原內容
+    aesgcm = AESGCM(aes_key)
+    payload = aesgcm.decrypt(nonce, encrypted_payload, None)
+
+    # 5. 拆解出隱藏的原始檔名與影片資料
+    header_len = struct.unpack(">I", payload[:4])[0]
+    header_info = json.loads(payload[4:4 + header_len].decode("utf-8"))
+    raw_bytes = payload[4 + header_len:]
+
+    # 6. 儲存回原本的影片檔
+    restored_path = os.path.join(output_dir, header_info["filename"])
+    with open(restored_path, "wb") as f:
+        f.write(raw_bytes)
+    _LOG.info(f'=== 解密成功！已還原檔案：{restored_path}')
+    return None
+def decrypt_all_enc_with_private_key(private_key_path: str, output_dir: str = "."):
+    source_dir = Path(output_dir)
+    enc_file_paths = list(source_dir.glob("*.enc"))             #找超過1層請用rglob()
+    for local_file in enc_file_paths:
+        _LOG.info(f'=== decoding {local_file} ...')
+        decrypt_file_with_private_key(str(local_file), private_key_path, output_dir)
+    return None
+    
+# ====== 開始 custom class
+class TextConcatNode:
+    # 1. 定義輸入介面
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                # 支援輸入連線，也支援手動輸入預設值
+                "text_1": ("STRING", {"multiline": True, "default": "Hello"}),
+                "text_2": ("STRING", {"multiline": False, "default": "ComfyUI"}),
+                # 如果只想要連線點、不要輸入框，加上 "forceInput": True
+                "separator": ("STRING", {"default": " ", "forceInput": True}), 
+            },
+            "optional": {
+                # 選填輸入放在這裡
+            }
+        }
+
+    # 2. 定義輸出資料型別 (必須是 Tuple 元組格式，即使只有一個輸出也要加逗號)
+    RETURN_TYPES = ("STRING",)
+    # 定義輸出接點的顯示名稱 (可選)
+    RETURN_NAMES = ("combined_text",)
+
+    # 3. 指定執行時要呼叫的函式名稱
+    FUNCTION = "combine_text"
+
+    # 4. 節點在右鍵選單中的分類路徑
+    CATEGORY = "comfyui-rick-nodes/Others"
+
+    # my_test
+    OUTPUT_TOOLTIPS = (
+        "My output tooltips!",
+    )
+    OUTPUT_NODE = False
+    DESCRIPTION = "My node descrption!"
+
+
+    # 5. 核心處理邏輯 (函式名稱必須與 FUNCTION 一致，第一個參數固定為 self)
+    def combine_text(self, text_1, text_2, separator=""):
+        result = f"{text_1}{separator}{text_2}"
+        # 回傳值必須是 Tuple，且數量與順序需對應 RETURN_TYPES
+        return (result,)
+
+class SaveEncryptedImage:
+    def __init__(self):
+        import folder_paths
+        self.output_dir = folder_paths.get_output_directory()
+        self.type = "output"
+        self.prefix_append = ""
+        self.compress_level = 4
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "images": ("IMAGE", {"tooltip": "The images to save."}),
+                "filename_prefix": ("STRING", {
+                    "default": "ComfyUI",
+                    "tooltip": "The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."
+                }),
+                "public_key_path": ("STRING", {
+                    "default": "public_key.pem",
+                    "tooltip": "The public_key_path relative to input folder."
+                }),
+            },
+            "hidden": {
+                "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"
+            },
+        }
+        
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("images",)
+    OUTPUT_TOOLTIPS = ("The input images",)
+    
+    FUNCTION = "save_images"
+
+    OUTPUT_NODE = True
+
+    CATEGORY = "comfyui-rick-nodes/Encrypt"
+    DESCRIPTION = "Saves the encrypted images to your ComfyUI output directory using enc format. The images will be encrypted using AES-256-GCM + RSA."
+
+    def save_images(self, images, filename_prefix="ComfyUI", public_key_path="public_key.pem", prompt=None, extra_pnginfo=None):
+        import io
+        import numpy as np
+        import folder_paths
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+        from comfy.cli_args import args
+        
+        filename_prefix += self.prefix_append
+        full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
+            filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0]
+        )
+        
+        _LOG.info('=== 組合公鑰完整路徑 ...')
+        input_dir = folder_paths.get_input_directory()
+        public_key_path_full = os.path.join(input_dir, public_key_path)
+        
+        saved_paths = []
+        for (batch_number, image) in enumerate(images):
+            i = 255. * image.cpu().numpy()
+            img = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8))
+            metadata = None
+            if not args.disable_metadata:
+                metadata = PngInfo()
+                if prompt is not None:
+                    metadata.add_text("prompt", json.dumps(prompt))
+                if extra_pnginfo is not None:
+                    for x in extra_pnginfo:
+                        metadata.add_text(x, json.dumps(extra_pnginfo[x]))
+
+            _LOG.info('=== 將圖片與 ComfyUI metadata 寫入記憶體緩衝區，取得 raw_bytes ...')
+            img_buffer = io.BytesIO()
+            img.save(img_buffer, format="PNG", pnginfo=metadata, compress_level=self.compress_level)
+            raw_bytes = img_buffer.getvalue()
+
+            _LOG.info('=== 準備原始檔名（寫入密文內）與實際輸出的 .enc 檔名 ...')
+            filename_with_batch_num = filename.replace("%batch_num%", str(batch_number))
+            original_filename = f"{filename_with_batch_num}_{counter:05}_.png"
+            enc_file = f"{filename_with_batch_num}_{counter:05}_.enc"
+            output_path = os.path.join(full_output_folder, enc_file)
+
+            _LOG.info('=== 呼叫加密函式輸出 .enc 檔案 ...')
+            encrypt_data_with_public_key(
+                raw_bytes=raw_bytes,
+                original_filename=original_filename,
+                public_key_path=public_key_path_full,
+                output_path=output_path
+            )
+            
+            # 主動清除明文變數參考
+            del raw_bytes
+        
+            _LOG.info('=== 組合相對於 output 目錄的路徑（若無子目錄則直接回傳檔名，統一轉為正斜線 /）...')
+            rel_path = os.path.join(subfolder, enc_file) if subfolder else enc_file
+            saved_paths.append(rel_path.replace("\\", "/"))
+            
+            counter += 1
+
+        _LOG.info('=== 不回傳 "ui" 欄位，避免前端渲染預覽圖；回傳包含路徑清單的元組')
+        #return (saved_paths,)
+        return { "result" : (images,) }
+
+class SaveEncryptedVideo:
+    # use V1 schema in order to compatible with older version of comfyUI
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "video": ("VIDEO", {
+                    "tooltip": "The video to save."
+                }),
+                "filename_prefix": ("STRING", {
+                    "default": "video/ComfyUI",
+                    "tooltip": "The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."
+                }),
+                "format": (["auto", "mp4", "mkv", "webm", "mov"], {
+                    "default": "auto",
+                    "tooltip": "Auto uses MOV for ProRes, WebM for AV1, and MP4 otherwise."
+                }),
+                "codec": (["auto", "h264", "av1", "prores"], {
+                    "default": "auto",
+                    "tooltip": "The video codec to use."
+                }),
+                "public_key_path": ("STRING", {
+                    "default": "public_key.pem",
+                    "tooltip": "The public_key_path relative to input folder."
+                }),
+            },
+            "hidden": {
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+            },
+        }
+
+    RETURN_TYPES = ("VIDEO",)
+    RETURN_NAMES = ("video",)
+    OUTPUT_TOOLTIPS = ("The input video.",)
+
+    CATEGORY = "comfyui-rick-nodes/Encrypt"
+    DESCRIPTION = "Saves the encrypted video to your ComfyUI output directory using enc format. The video will be encrypted using AES-256-GCM + RSA."
+    OUTPUT_NODE = True
+
+    FUNCTION = "execute"
+    
+    @classmethod
+    def execute(cls, video: Input.Video, filename_prefix, format: io.DynamicCombo.Type | str, codec: io.DynamicCombo.Type | None = None, public_key_path="public_key.pem", prompt=None, extra_pnginfo=None) -> io.NodeOutput:
+        if isinstance(format, dict):
+            format_name = format["format"]
+            codec = format.get("codec") or codec
+        else:
+            format_name = format
+        if codec is None:
+            codec = {"codec": "prores" if format_name == "mov" else "auto"}
+        elif isinstance(codec, str):
+            # 若傳入的是字串（例如 "h264" 或 "auto"），自動轉換為字典格式
+            codec = {"codec": codec}
+        codec_name = codec["codec"]
+        if format_name == "auto":
+            format_name = {"av1": "webm", "prores": "mov"}.get(codec_name, "mp4")
+        encoding = codec.get("encoding") or {}
+        width, height = video.get_dimensions()
+        full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
+            filename_prefix,
+            folder_paths.get_output_directory(),
+            width,
+            height
+        )
+        
+        saved_metadata = None
+        if not args.disable_metadata:
+            _LOG.info('=== 安全處理 Metadata（優先使用外部傳入的參數，其次嘗試讀取 cls.hidden）')
+            metadata = {}
+            hidden_data = getattr(cls, "hidden", None)
+            eff_extra_pnginfo = extra_pnginfo if extra_pnginfo is not None else getattr(hidden_data, "extra_pnginfo", None)
+            eff_prompt = prompt if prompt is not None else getattr(hidden_data, "prompt", None)
+
+            if eff_extra_pnginfo is not None:
+                metadata.update(eff_extra_pnginfo)
+            if eff_prompt is not None:
+                metadata["prompt"] = eff_prompt
+            if len(metadata) > 0:
+                saved_metadata = metadata
+                
+        _LOG.info('=== 組合公鑰完整路徑 ...')
+        input_dir = folder_paths.get_input_directory()
+        public_key_path_full = os.path.join(input_dir, public_key_path)
+        
+        _LOG.info('=== 純記憶體中編碼影片（明文完全不經過硬碟與 output）')
+        mem_buffer = py_io.BytesIO()
+        try:
+            video.save_to(
+                mem_buffer,
+                format=Types.VideoContainer(format_name),
+                codec=Types.VideoCodec(codec_name),
+                metadata=saved_metadata,
+                crf=encoding.get("crf"),
+            )
+            raw_bytes = mem_buffer.getvalue()
+        finally:
+            mem_buffer.close()
+
+        _LOG.info('=== 準備原始檔名與最終 .enc 輸出路徑，並呼叫加密函式')
+        ext = Types.VideoContainer.get_extension(format_name)
+        original_filename = f"{filename}_{counter:05}_.{ext}"
+        enc_filename = f"{filename}_{counter:05}_.enc"
+        output_path = os.path.join(full_output_folder, enc_filename)
+
+        encrypt_data_with_public_key(
+            raw_bytes=raw_bytes,
+            original_filename=original_filename,
+            public_key_path=public_key_path_full,
+            output_path=output_path,
+        )
+
+        _LOG.info('=== 釋放記憶體中的明文位元組')
+        del raw_bytes
+
+        return io.NodeOutput(video)
+    
+class AnyType(str):
+    def __ne__(self, __value: object) -> bool:
+        return False
+# 建立實例，字串 "*" 在前端介面會顯示為萬用接點
+any_type = AnyType("*")
+        
+class DecryptAllEnc:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "private_key_path": ("STRING", {
+                    "default": "private_key.pem",
+                    "tooltip": "The private_key_path relative to output folder."
+                }),
+            },
+            "optional": {
+                "wait_for": (any_type, {"forceInput": True, "tooltip": "有需要時,可以連接前置節點以強制本節點在最後執行"}),
+            }
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "decryptAllEnc"
+    CATEGORY = "comfyui-rick-nodes/Decrypt"
+    OUTPUT_NODE = True
+    DESCRIPTION = "Decrypt all enc files in the output folder."
+
+    def decryptAllEnc(self, private_key_path='private_key.pem', wait_for=None):
+        import folder_paths
+        output_dir = folder_paths.get_output_directory()
+        private_key_path_full = os.path.join(output_dir, private_key_path)
+        _LOG.info(f'=== private_key_path_full: {private_key_path_full}')
+        _LOG.info(f'=== output_dir: {output_dir}')
+        decrypt_all_enc_with_private_key(private_key_path_full, output_dir)
+        return ()
+# ====== 結束 custom class
