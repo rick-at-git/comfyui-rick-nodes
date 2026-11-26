@@ -7,7 +7,6 @@ A custom node pack for ComfyUI designed to protect your generated images and vid
 * **Hybrid Encryption (AES-256-GCM + RSA-OAEP)**: Uses a unique 256-bit AES key per file for fast encryption, secured by a 2048-bit RSA public key.
 * **Filename & Metadata Privacy**: Hides the original filename (and embedded ComfyUI workflow metadata) inside the encrypted payload.
 * **Batch Decryption**: Easily decrypt all `.enc` files in your output directory using your RSA private key.
-* **Text Utility**: Includes a simple text concatenation node with custom separator support.
 
 ---
 
