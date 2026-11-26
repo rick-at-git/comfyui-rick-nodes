@@ -77,15 +77,6 @@ make_AES_256_GCM_keys(output_dir="./my_keys")
   * `private_key_path` (`STRING`): Path to `private_key.pem` relative to the ComfyUI `output/` folder (default: `private_key.pem`).
   * `wait_for` (`*`, *Optional*): Any-type input to enforce execution order (connect an upstream node so decryption runs last).
 
-### 4. 文字合併節點 (Text Concat)
-* **Category**: `comfyui-rick-nodes/Others`
-* **Description**: Concatenates two strings using a specified separator.
-* **Inputs**:
-  * `text_1` (`STRING`): First text block (multiline).
-  * `text_2` (`STRING`): Second text block.
-  * `separator` (`STRING`): Separator string (force input connection).
-* **Outputs**: `combined_text` (`STRING`).
-
 ---
 
 ## 🔒 Security Note
