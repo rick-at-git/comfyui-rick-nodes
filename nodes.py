@@ -26,6 +26,11 @@ import numpy as np
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+# audio lock
+import torch.nn.functional as F
+import torchaudio
+import comfy.nested_tensor
+
 def make_AES_256_GCM_keys(output_dir: str | Path = ".") -> None:
     # 確保目標資料夾存在（若不存在則自動建立）
     out_path = Path(output_dir)
@@ -128,17 +133,84 @@ def decrypt_file_with_private_key(enc_file_path: str, private_key_path: str, out
     restored_path = os.path.join(output_dir, header_info["filename"])
     with open(restored_path, "wb") as f:
         f.write(raw_bytes)
-    _LOG.info(f'=== 解密成功！已還原檔案：{restored_path}')
+    print(f'=== 解密成功！已還原檔案：{restored_path}')
     return None
 def decrypt_all_enc_with_private_key(private_key_path: str, output_dir: str = "."):
     source_dir = Path(output_dir)
     enc_file_paths = list(source_dir.glob("*.enc"))             #找超過1層請用rglob()
     for local_file in enc_file_paths:
-        _LOG.info(f'=== decoding {local_file} ...')
+        print(f'=== decoding {local_file} ...')
         decrypt_file_with_private_key(str(local_file), private_key_path, output_dir)
     return None
     
 # ====== 開始 custom class
+class MiniMaxH3NativeAudioLock:
+    """Replace H3's target audio latent with user audio and denoise video only."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "av_latent": (
+                    "LATENT",
+                    {"tooltip": "AV latent from MiniMax conditioning node"},
+                ),
+                "audio_vae": ("VAE",),
+                "audio": (
+                    "AUDIO",
+                    {"tooltip": "Audio to lock into the H3 latent"},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL", "LATENT", "AUDIO")
+    RETURN_NAMES = ("model", "av_latent", "exact_audio")
+    OUTPUT_TOOLTIPS = (
+        "Cloned H3 model with audio-lock enabled.",
+        "AV latent for KSampler",
+        "Original audio passed through unchanged.",
+    )
+    FUNCTION = "lock_audio"
+    CATEGORY = "comfyui-rick-nodes/Others"
+    DESCRIPTION = (
+        "Encodes exact user audio into H3's target AV latent, fixes the audio stream at its clean "
+        "timestep, and masks sampling so H3 denoises only video while jointly attending to the song."
+    )
+
+    def lock_audio(self, model, av_latent, audio_vae, audio):
+        samples = av_latent.get("samples")
+        if samples is None or not getattr(samples, "is_nested", False):
+            raise ValueError("MiniMaxH3NativeAudioLock requires a joint MiniMax H3 AV latent.")
+
+        video_latent, target_audio_template = samples.unbind()[:2]
+        waveform = audio["waveform"][:1]
+        sample_rate = int(audio["sample_rate"])
+        vae_rate = int(getattr(audio_vae, "audio_sample_rate", 32000))
+        if sample_rate != vae_rate:
+            waveform = torchaudio.functional.resample(waveform, sample_rate, vae_rate)
+
+        exact_audio_latent = audio_vae.encode(waveform.movedim(1, -1))
+        target_t = target_audio_template.shape[-1]
+        if exact_audio_latent.shape[-1] > target_t:
+            exact_audio_latent = exact_audio_latent[..., :target_t]
+        elif exact_audio_latent.shape[-1] < target_t:
+            exact_audio_latent = F.pad(exact_audio_latent, (0, target_t - exact_audio_latent.shape[-1]))
+
+        locked = dict(av_latent)
+        locked["samples"] = comfy.nested_tensor.NestedTensor((video_latent, exact_audio_latent))
+        locked["noise_mask"] = comfy.nested_tensor.NestedTensor(
+            (torch.ones_like(video_latent), torch.zeros_like(exact_audio_latent))
+        )
+
+        patched_model = model.clone()
+        transformer_options = patched_model.model_options["transformer_options"] = (
+            patched_model.model_options.get("transformer_options", {}).copy()
+        )
+        transformer_options["minimax_h3_lock_audio_clean"] = True
+        return (patched_model, locked, audio)
+
+
 class TextConcatNode:
     # 1. 定義輸入介面
     @classmethod
@@ -181,6 +253,8 @@ class TextConcatNode:
         # 回傳值必須是 Tuple，且數量與順序需對應 RETURN_TYPES
         return (result,)
 
+#class MakeRSAKeys:
+
 class SaveEncryptedImage:
     def __init__(self):
         import folder_paths
@@ -220,13 +294,6 @@ class SaveEncryptedImage:
     DESCRIPTION = "Saves the encrypted images to your ComfyUI output directory using enc format. The images will be encrypted using AES-256-GCM + RSA."
 
     def save_images(self, images, filename_prefix="ComfyUI_Image", public_key_path="public_key.pem", prompt=None, extra_pnginfo=None):
-        #import io
-        #import folder_paths
-        #import numpy as np
-        #from PIL import Image
-        #from PIL.PngImagePlugin import PngInfo
-        #from comfy.cli_args import args
-        
         filename_prefix += self.prefix_append
         full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
             filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0]
@@ -236,6 +303,7 @@ class SaveEncryptedImage:
         input_dir = folder_paths.get_input_directory()
         public_key_path_full = os.path.join(input_dir, public_key_path)
         
+        _LOG.info('=== 讀取圖片列表 ...')
         saved_paths = []
         for (batch_number, image) in enumerate(images):
             i = 255. * image.cpu().numpy()
@@ -268,7 +336,7 @@ class SaveEncryptedImage:
                 output_path=output_path
             )
             
-            # 主動清除明文變數參考
+            _LOG.info('=== 清除明文變數參考 ...')
             del raw_bytes
         
             _LOG.info('=== 組合相對於 output 目錄的路徑（若無子目錄則直接回傳檔名，統一轉為正斜線 /）...')
@@ -424,7 +492,7 @@ class SaveEncryptedAudio:
         prompt=None,
         extra_pnginfo=None,
     ):
-        # 1. 解析並驗證相對於 ComfyUI input 資料夾的 RSA Public Key 路徑
+        _LOG.info('=== 解析並驗證相對於 ComfyUI input 資料夾的 RSA Public Key 路徑 ...')
         clean_rel_path = public_key_path.strip().lstrip("/\\")
         base_input_dir = os.path.abspath(self.input_dir)
         key_path = os.path.abspath(os.path.join(base_input_dir, clean_rel_path))
@@ -443,7 +511,7 @@ class SaveEncryptedAudio:
                 f"RSA public key not found in input folder at: {key_path}"
             )
 
-        # 2. 取得儲存路徑與檔名計數器
+        _LOG.info('=== 取得儲存路徑與檔名計數器 ...')
         waveform = audio["waveform"]
         sample_rate = audio["sample_rate"]
 
@@ -456,19 +524,19 @@ class SaveEncryptedAudio:
             )
         )
 
-        # 3. 逐一處理 Batch 中的音訊並呼叫 encrypt_data_with_public_key 加密儲存
+        _LOG.info('=== 逐一處理 Batch 中的音訊並呼叫 encrypt_data_with_public_key 加密儲存 ...')
         for batch_number, single_waveform in enumerate(waveform):
             filename_with_batch_num = filename.replace(
                 "%batch_num%", str(batch_number)
             )
             base_name = f"{filename_with_batch_num}_{counter:05}_"
 
-            # 組合包含真實副檔名的原始檔名，寫入加密標頭
+            _LOG.info('=== 組合包含真實副檔名的原始檔名，寫入加密標頭 ...')
             original_filename = f"{base_name}.{format}"
             enc_file = f"{base_name}.enc"
             filepath = os.path.join(full_output_folder, enc_file)
 
-            # 使用 PyAV (av) 進行記憶體內編碼，避開 torchcodec 問題
+            _LOG.info('=== 使用 PyAV (av) 進行記憶體內編碼，避開 torchcodec 問題 ...')
             raw_bytes = encode_audio_to_bytes(
                 waveform=single_waveform,
                 sample_rate=sample_rate,
@@ -476,7 +544,7 @@ class SaveEncryptedAudio:
                 quality=quality,
             )
 
-            # 呼叫外部指定的加密函式
+            _LOG.info('=== 呼叫加密函式 ...')
             encrypt_data_with_public_key(
                 raw_bytes=raw_bytes,
                 original_filename=original_filename,
@@ -486,7 +554,7 @@ class SaveEncryptedAudio:
 
             counter += 1
 
-        # V1 取消 UI 預覽並回傳 tuple 形式的輸出
+        _LOG.info('=== 取消 UI 預覽並回傳 tuple 形式的輸出')
         return (audio,)
 
 class SaveEncryptedVideo:
@@ -541,7 +609,7 @@ class SaveEncryptedVideo:
         if codec is None:
             codec = {"codec": "prores" if format_name == "mov" else "auto"}
         elif isinstance(codec, str):
-            # 若傳入的是字串（例如 "h264" 或 "auto"），自動轉換為字典格式
+            _LOG.info('=== 傳入是字串（例如 "h264" 或 "auto"），自動轉換為字典格式 ...')
             codec = {"codec": codec}
         codec_name = codec["codec"]
         if format_name == "auto":
@@ -611,7 +679,6 @@ class AnyType(str):
         return False
 # 建立實例，字串 "*" 在前端介面會顯示為萬用接點
 any_type = AnyType("*")
-        
 class DecryptAllEnc:
     @classmethod
     def INPUT_TYPES(s):
