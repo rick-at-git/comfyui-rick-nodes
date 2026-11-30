@@ -1,3 +1,4 @@
+import io as py_io
 import os
 import sys
 import json
@@ -10,10 +11,18 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import logging
 _LOG = logging.getLogger("comfyui-rick-nodes")
 
-from comfy_api.latest import io, Input, Types
+# audio
+from comfy.comfy_types import IO
+
+# video
 import folder_paths
+from comfy_api.latest import io, Input, Types
 from comfy.cli_args import args
-import io as py_io
+
+# images
+import numpy as np
+from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 def make_AES_256_GCM_keys(output_dir: str | Path = ".") -> None:
     # 確保目標資料夾存在（若不存在則自動建立）
@@ -209,12 +218,12 @@ class SaveEncryptedImage:
     DESCRIPTION = "Saves the encrypted images to your ComfyUI output directory using enc format. The images will be encrypted using AES-256-GCM + RSA."
 
     def save_images(self, images, filename_prefix="ComfyUI", public_key_path="public_key.pem", prompt=None, extra_pnginfo=None):
-        import io
-        import numpy as np
-        import folder_paths
-        from PIL import Image
-        from PIL.PngImagePlugin import PngInfo
-        from comfy.cli_args import args
+        #import io
+        #import folder_paths
+        #import numpy as np
+        #from PIL import Image
+        #from PIL.PngImagePlugin import PngInfo
+        #from comfy.cli_args import args
         
         filename_prefix += self.prefix_append
         full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
@@ -269,6 +278,217 @@ class SaveEncryptedImage:
         _LOG.info('=== 不回傳 "ui" 欄位，避免前端渲染預覽圖；回傳包含路徑清單的元組')
         #return (saved_paths,)
         return { "result" : (images,) }
+
+import av
+import torch
+def encode_audio_to_bytes(
+    waveform: torch.Tensor, sample_rate: int, format: str, quality: str
+) -> bytes:
+    """使用 ComfyUI 內建的 PyAV (av) 將音訊 Tensor 編碼為指定格式的 bytes，不依賴 torchcodec。"""
+    buffer = py_io.BytesIO()
+
+    # 對應容器格式與編碼器
+    container_format = "ogg" if format == "opus" else format
+    codec_map = {
+        "flac": "flac",
+        "mp3": "libmp3lame",
+        "opus": "libopus",
+    }
+    codec_name = codec_map[format]
+
+    # 設定音訊聲道數與佈局
+    channels = waveform.shape
+    layout = "mono" if channels == 1 else "stereo"
+
+    # 將 Tensor 轉為連續的 float32 numpy 陣列，形狀 [Channels, Samples]
+    audio_np = waveform.detach().cpu().to(torch.float32).numpy()
+
+    # Opus 僅支援特定採樣率 (48000, 24000, 16000, 12000, 8000)，若不符則調整為 48000
+    target_sample_rate = sample_rate
+    if format == "opus" and sample_rate not in (
+        48000,
+        24000,
+        16000,
+        12000,
+        8000,
+    ):
+        target_sample_rate = 48000
+
+    with av.open(buffer, mode="w", format=container_format) as output_container:
+        stream = output_container.add_stream(
+            codec_name, rate=target_sample_rate, layout=layout
+        )
+
+        # 設定音質 / 位元率
+        if format == "mp3":
+            if quality == "V0":
+                stream.codec_context.qscale = 2
+            elif quality in ("128k", "320k"):
+                stream.bit_rate = int(quality.replace("k", "000"))
+        elif format == "opus":
+            if quality in ("64k", "96k", "128k", "192k", "320k"):
+                stream.bit_rate = int(quality.replace("k", "000"))
+
+        # 建立 PyAV AudioFrame (fltp = planar float32)
+        frame = av.AudioFrame.from_ndarray(audio_np, format="fltp", layout=layout)
+        frame.sample_rate = sample_rate
+
+        # 若採樣率不同 (例如 Opus 自動轉 48kHz)，使用 AudioResampler 進行重採樣
+        if target_sample_rate != sample_rate:
+            resampler = av.AudioResampler(
+                format="fltp", layout=layout, rate=target_sample_rate
+            )
+            frames = resampler.resample(frame)
+        else:
+            frames = [frame]
+
+        for f in frames:
+            for packet in stream.encode(f):
+                output_container.mux(packet)
+
+        # Flush 編碼器緩衝區
+        for packet in stream.encode(None):
+            output_container.mux(packet)
+
+    return buffer.getvalue()
+class SaveEncryptedAudio:
+    def __init__(self):
+        self.output_dir = folder_paths.get_output_directory()
+        self.input_dir = folder_paths.get_input_directory()
+        self.type = "output"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio": ("AUDIO", {"tooltip": "The audio to save."}),
+                "filename_prefix": (
+                    "STRING",
+                    {
+                        "default": "audio_enc",
+                        "tooltip": (
+                            "The prefix for the file to save. May include"
+                            " formatting tokens such as %date:yyyy-MM-dd%."
+                        ),
+                    },
+                ),
+                "public_key_path": (
+                    "STRING",
+                    {
+                        "default": "public_key.pem",
+                        "tooltip": (
+                            "Path to the RSA public_key.pem relative to the"
+                            " ComfyUI input folder."
+                        ),
+                    },
+                ),
+                "format": (
+                    ["flac", "mp3", "opus"],
+                    {
+                        "default": "flac",
+                        "tooltip": (
+                            "The internal audio format before encryption (saved"
+                            " inside .enc)."
+                        ),
+                    },
+                ),
+                "quality": (
+                    ["V0", "64k", "96k", "128k", "192k", "320k"],
+                    {
+                        "default": "V0",
+                        "tooltip": (
+                            "Audio quality for mp3 (V0, 128k, 320k) or opus"
+                            " (64k-320k). Ignored for flac."
+                        ),
+                    },
+                ),
+            },
+            "hidden": {
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+            },
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    RETURN_NAMES = ("audio",)
+    FUNCTION = "execute"
+    CATEGORY = "audio"
+    OUTPUT_NODE = True
+
+    def execute(
+        self,
+        audio,
+        filename_prefix="audio_enc",
+        public_key_path="public_key.pem",
+        format="flac",
+        quality="V0",
+        prompt=None,
+        extra_pnginfo=None,
+    ):
+        # 1. 解析並驗證相對於 ComfyUI input 資料夾的 RSA Public Key 路徑
+        clean_rel_path = public_key_path.strip().lstrip("/\\")
+        base_input_dir = os.path.abspath(self.input_dir)
+        key_path = os.path.abspath(os.path.join(base_input_dir, clean_rel_path))
+
+        if (
+            os.path.commonpath([base_input_dir, key_path]) != base_input_dir
+            or key_path == base_input_dir
+        ):
+            raise ValueError(
+                "Invalid public_key_path: path must be inside ComfyUI's input"
+                " folder."
+            )
+
+        if not os.path.isfile(key_path):
+            raise FileNotFoundError(
+                f"RSA public key not found in input folder at: {key_path}"
+            )
+
+        # 2. 取得儲存路徑與檔名計數器
+        waveform = audio["waveform"]
+        sample_rate = audio["sample_rate"]
+
+        full_output_folder, filename, counter, subfolder, filename_prefix = (
+            folder_paths.get_save_image_path(
+                filename_prefix,
+                self.output_dir,
+                waveform.shape,
+                waveform.shape,
+            )
+        )
+
+        # 3. 逐一處理 Batch 中的音訊並呼叫 encrypt_data_with_public_key 加密儲存
+        for batch_number, single_waveform in enumerate(waveform):
+            filename_with_batch_num = filename.replace(
+                "%batch_num%", str(batch_number)
+            )
+            base_name = f"{filename_with_batch_num}_{counter:05}_"
+
+            # 組合包含真實副檔名的原始檔名，寫入加密標頭
+            original_filename = f"{base_name}.{format}"
+            enc_file = f"{base_name}.enc"
+            filepath = os.path.join(full_output_folder, enc_file)
+
+            # 使用 PyAV (av) 進行記憶體內編碼，避開 torchcodec 問題
+            raw_bytes = encode_audio_to_bytes(
+                waveform=single_waveform,
+                sample_rate=sample_rate,
+                format=format,
+                quality=quality,
+            )
+
+            # 呼叫外部指定的加密函式
+            encrypt_data_with_public_key(
+                raw_bytes=raw_bytes,
+                original_filename=original_filename,
+                public_key_path=key_path,
+                output_path=filepath,
+            )
+
+            counter += 1
+
+        # V1 取消 UI 預覽並回傳 tuple 形式的輸出
+        return (audio,)
 
 class SaveEncryptedVideo:
     # use V1 schema in order to compatible with older version of comfyUI
@@ -415,7 +635,7 @@ class DecryptAllEnc:
     DESCRIPTION = "Decrypt all enc files in the output folder."
 
     def decryptAllEnc(self, private_key_path='private_key.pem', wait_for=None):
-        import folder_paths
+        #import folder_paths
         output_dir = folder_paths.get_output_directory()
         private_key_path_full = os.path.join(output_dir, private_key_path)
         _LOG.info(f'=== private_key_path_full: {private_key_path_full}')
