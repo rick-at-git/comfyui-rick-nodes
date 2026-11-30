@@ -13,6 +13,8 @@ _LOG = logging.getLogger("comfyui-rick-nodes")
 
 # audio
 from comfy.comfy_types import IO
+import av
+import torch
 
 # video
 import folder_paths
@@ -214,7 +216,7 @@ class SaveEncryptedImage:
 
     OUTPUT_NODE = True
 
-    CATEGORY = "comfyui-rick-nodes/Encrypt"
+    CATEGORY = "comfyui-rick-nodes/Encryption"
     DESCRIPTION = "Saves the encrypted images to your ComfyUI output directory using enc format. The images will be encrypted using AES-256-GCM + RSA."
 
     def save_images(self, images, filename_prefix="ComfyUI_Image", public_key_path="public_key.pem", prompt=None, extra_pnginfo=None):
@@ -248,7 +250,7 @@ class SaveEncryptedImage:
                         metadata.add_text(x, json.dumps(extra_pnginfo[x]))
 
             _LOG.info('=== 將圖片與 ComfyUI metadata 寫入記憶體緩衝區，取得 raw_bytes ...')
-            img_buffer = io.BytesIO()
+            img_buffer = py_io.BytesIO()
             img.save(img_buffer, format="PNG", pnginfo=metadata, compress_level=self.compress_level)
             raw_bytes = img_buffer.getvalue()
 
@@ -276,11 +278,8 @@ class SaveEncryptedImage:
             counter += 1
 
         _LOG.info('=== 不回傳 "ui" 欄位，避免前端渲染預覽圖；回傳包含路徑清單的元組')
-        #return (saved_paths,)
-        return { "result" : (images,) }
+        return (images,)
 
-import av
-import torch
 def encode_audio_to_bytes(
     waveform: torch.Tensor, sample_rate: int, format: str, quality: str
 ) -> bytes:
@@ -412,7 +411,7 @@ class SaveEncryptedAudio:
     RETURN_TYPES = ("AUDIO",)
     RETURN_NAMES = ("audio",)
     FUNCTION = "execute"
-    CATEGORY = "audio"
+    CATEGORY = "comfyui-rick-nodes/Encryption"
     OUTPUT_NODE = True
 
     def execute(
@@ -526,7 +525,7 @@ class SaveEncryptedVideo:
     RETURN_NAMES = ("video",)
     OUTPUT_TOOLTIPS = ("The input video.",)
 
-    CATEGORY = "comfyui-rick-nodes/Encrypt"
+    CATEGORY = "comfyui-rick-nodes/Encryption"
     DESCRIPTION = "Saves the encrypted video to your ComfyUI output directory using enc format. The video will be encrypted using AES-256-GCM + RSA."
     OUTPUT_NODE = True
 
@@ -605,7 +604,7 @@ class SaveEncryptedVideo:
         _LOG.info('=== 釋放記憶體中的明文位元組')
         del raw_bytes
 
-        return io.NodeOutput(video)
+        return (video,)
     
 class AnyType(str):
     def __ne__(self, __value: object) -> bool:
@@ -630,7 +629,7 @@ class DecryptAllEnc:
 
     RETURN_TYPES = ()
     FUNCTION = "decryptAllEnc"
-    CATEGORY = "comfyui-rick-nodes/Decrypt"
+    CATEGORY = "comfyui-rick-nodes/Encryption"
     OUTPUT_NODE = True
     DESCRIPTION = "Decrypt all enc files in the output folder."
 
