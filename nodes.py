@@ -193,7 +193,7 @@ class SaveEncryptedImage:
             "required": {
                 "images": ("IMAGE", {"tooltip": "The images to save."}),
                 "filename_prefix": ("STRING", {
-                    "default": "ComfyUI",
+                    "default": "ComfyUI_Image",
                     "tooltip": "The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."
                 }),
                 "public_key_path": ("STRING", {
@@ -217,7 +217,7 @@ class SaveEncryptedImage:
     CATEGORY = "comfyui-rick-nodes/Encrypt"
     DESCRIPTION = "Saves the encrypted images to your ComfyUI output directory using enc format. The images will be encrypted using AES-256-GCM + RSA."
 
-    def save_images(self, images, filename_prefix="ComfyUI", public_key_path="public_key.pem", prompt=None, extra_pnginfo=None):
+    def save_images(self, images, filename_prefix="ComfyUI_Image", public_key_path="public_key.pem", prompt=None, extra_pnginfo=None):
         #import io
         #import folder_paths
         #import numpy as np
@@ -365,7 +365,7 @@ class SaveEncryptedAudio:
                 "filename_prefix": (
                     "STRING",
                     {
-                        "default": "audio_enc",
+                        "default": "ComfyUI_Audio",
                         "tooltip": (
                             "The prefix for the file to save. May include"
                             " formatting tokens such as %date:yyyy-MM-dd%."
@@ -418,7 +418,7 @@ class SaveEncryptedAudio:
     def execute(
         self,
         audio,
-        filename_prefix="audio_enc",
+        filename_prefix="ComfyUI_Audio",
         public_key_path="public_key.pem",
         format="flac",
         quality="V0",
@@ -500,7 +500,7 @@ class SaveEncryptedVideo:
                     "tooltip": "The video to save."
                 }),
                 "filename_prefix": ("STRING", {
-                    "default": "video/ComfyUI",
+                    "default": "ComfyUI_Video",
                     "tooltip": "The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."
                 }),
                 "format": (["auto", "mp4", "mkv", "webm", "mov"], {
