@@ -1,6 +1,6 @@
 #from .nodes import TextConcatNode
 from .nodes import DecryptAllEnc, SaveEncryptedImage, SaveEncryptedVideo, SaveEncryptedAudio
-from .nodes import MiniMaxH3NativeAudioLock
+#from .nodes import MiniMaxH3NativeAudioLock
 #UploadAnyFile, MyLoadImage
 
 # 程式內部識別用的名稱映射 (鍵名必須全域唯一)
@@ -9,7 +9,7 @@ NODE_CLASS_MAPPINGS = {
     "MySaveEncryptedImage": SaveEncryptedImage,
     "MySaveEncryptedVideo": SaveEncryptedVideo,
     "MySaveEncryptedAudio": SaveEncryptedAudio,
-    "MyAudioLock": MiniMaxH3NativeAudioLock,
+    #"MyAudioLock": MiniMaxH3NativeAudioLock,
     #"MyMakeRSAKeys": MakeRSAKeys,
     #"MyTextConcatNode": TextConcatNode,
     #"MyUploadAnyFile": UploadAnyFile,
@@ -22,7 +22,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MySaveEncryptedImage": "Encrypt and save image",
     "MySaveEncryptedVideo": "Encrypt and save video",
     "MySaveEncryptedAudio": "Encrypt and save audio",
-    "MyAudioLock": "Lock audio",
+    #"MyAudioLock": "Lock audio",
     #"MyMakeRSAKeys": "Make RSA-2048 Keys",
     #"MyTextConcatNode": "文字合併節點 (Text Concat)",
     #"UploadAnyFile": "Upload Any File (上傳任意檔案)",
