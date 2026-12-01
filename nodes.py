@@ -36,11 +36,19 @@ def make_AES_256_GCM_keys(output_dir: str | Path = ".") -> None:
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
+    # 決定不重複的成對檔名（若預設名稱已存在，則自動加上 _1, _2, _3...）
+    private_key_path = out_path / "private_key.pem"
+    public_key_path = out_path / "public_key.pem"
+    counter = 1
+    while private_key_path.exists() or public_key_path.exists():
+        private_key_path = out_path / f"private_key_{counter}.pem"
+        public_key_path = out_path / f"public_key_{counter}.pem"
+        counter += 1
+
     # 1. 產生 2048-bit RSA 私鑰
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     # 2. 匯出私鑰 (請妥善保存在自己電腦)
-    private_key_path = out_path / "private_key.pem"
     private_key_path.write_bytes(
         private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -51,7 +59,6 @@ def make_AES_256_GCM_keys(output_dir: str | Path = ".") -> None:
 
     # 3. 匯出公鑰 (這把可以放心放到雲端伺服器上)
     public_key = private_key.public_key()
-    public_key_path = out_path / "public_key.pem"
     public_key_path.write_bytes(
         public_key.public_bytes(
             encoding=serialization.Encoding.PEM,
@@ -59,7 +66,7 @@ def make_AES_256_GCM_keys(output_dir: str | Path = ".") -> None:
         )
     )
 
-    _LOG.info(f'=== 金鑰對產生完成，已儲存至：{out_path.resolve()}')
+    _LOG.info(f"=== 金鑰對產生完成，已儲存為：{private_key_path.name} 與 {public_key_path.name}")
     return None
 def encrypt_data_with_public_key(raw_bytes: bytes, original_filename: str, public_key_path: str, output_path: str):
     # 1. 讀取公鑰
@@ -187,7 +194,164 @@ class TextConcatNode:
         # 回傳值必須是 Tuple，且數量與順序需對應 RETURN_TYPES
         return (result,)
 
-#class MakeRSAKeys:
+class MakeRSAKeys:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {},
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "execute"
+    CATEGORY = "comfyui-rick-nodes/Others"
+    OUTPUT_NODE = True  # 宣告為輸出節點，即使沒有連線也能獨立執行
+    DESCRIPTION = "Make RSA keys 'public_key.pem' and 'private_key.pem' to your ComfyUI output directory."
+
+    @classmethod
+    def IS_CHANGED(cls):
+        # 每次執行回傳新時間戳記，避免 ComfyUI 快取略過執行
+        return float(time.time())
+
+    def execute(self):
+        output_dir = folder_paths.get_output_directory()
+        make_AES_256_GCM_keys(output_dir)
+        return ()
+
+class LatentLoaderAdvanced_ToOutput:
+    """
+    一個進階 Latent 載入器，透過自訂前端 UI 支援從外部拖曳或上傳 .latent/.safetensors 檔案到 output 檔案夾。上限100MB
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent_file": ("STRING", {"default": "", "multiline": False}),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    OUTPUT_TOOLTIPS = ("The input latent file",)
+    
+    FUNCTION = "load_latent"
+    
+    CATEGORY = "comfyui-rick-nodes/Others"
+    DESCRIPTION = "Upload the .latent/.safetensors file to your ComfyUI output directory. (filesize <100Mb)"
+    
+    def load_latent(self, latent_file):
+        input_dir = os.path.abspath(folder_paths.get_input_directory())
+        latent_path = os.path.abspath(os.path.join(input_dir, latent_file))
+        # 加上 os.sep（斜線），確保路徑嚴格位於 input_dir 內部, 防止惡意檔案名'../'等導致目錄遍歷攻擊
+        if not latent_path.startswith(input_dir + os.sep):
+            raise FileNotFoundError(f"Invalid path specified: {latent_file}")
+        
+        if not latent_path or not os.path.exists(latent_path):
+            raise FileNotFoundError(f"File not found at path: {latent_path}.")
+
+        latent_data = None
+        try:
+            latent_data = safetensors.torch.load_file(latent_path, device="cpu")
+        except Exception:
+            try:
+                latent_data = torch.load(latent_path, map_location="cpu", weights_only=False)
+            except Exception as e:
+                raise RuntimeError(f"Failed to load file '{latent_file}'. It's not a valid safetensors or PyTorch file. Error: {e}")
+        
+        samples = None
+        if isinstance(latent_data, dict):
+            if 'samples' in latent_data and torch.is_tensor(latent_data['samples']):
+                samples = latent_data['samples']
+            elif 'latent_tensor' in latent_data and torch.is_tensor(latent_data['latent_tensor']):
+                samples = latent_data['latent_tensor']
+            else:
+                for key, value in latent_data.items():
+                    if torch.is_tensor(value) and value.numel() > 0:
+                        samples = value
+                        break
+        elif torch.is_tensor(latent_data):
+            samples = latent_data
+        
+        if samples is not None:
+            if samples.numel() == 0:
+                raise ValueError(f"The loaded latent file '{latent_file}' is empty or contains an empty tensor.")
+
+            if samples.ndim == 3:
+                samples = samples.unsqueeze(0)
+            
+            if samples.ndim not in [4, 5]:
+                raise ValueError(f"Loaded latent tensor from '{latent_file}' has an unsupported shape: {samples.shape}. Expected a 3D, 4D or 5D tensor.")
+
+            return ({"samples": samples},)
+        else:
+            raise ValueError(f"Could not extract a valid latent tensor from '{latent_file}'. The format may not be recognized.")
+    
+class LatentLoaderAdvanced_ToInput:
+    """
+    一個進階 Latent 載入器，透過自訂前端 UI 支援從外部拖曳或上傳 .latent/.safetensors 檔案到 input 檔案夾。上限100MB
+    """
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent_file": ("STRING", {"default": "", "multiline": False}),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    OUTPUT_TOOLTIPS = ("The input latent file",)
+    
+    FUNCTION = "load_latent"
+    
+    CATEGORY = "comfyui-rick-nodes/Others"
+    DESCRIPTION = "Upload the .latent/.safetensors file to your ComfyUI input directory. (filesize <100Mb)"
+    
+    def load_latent(self, latent_file):
+        input_dir = os.path.abspath(folder_paths.get_input_directory())
+        latent_path = os.path.abspath(os.path.join(input_dir, latent_file))
+        # 加上 os.sep（斜線），確保路徑嚴格位於 input_dir 內部, 防止惡意檔案名'../'等導致目錄遍歷攻擊
+        if not latent_path.startswith(input_dir + os.sep):
+            raise FileNotFoundError(f"Invalid path specified: {latent_file}")
+        
+        if not latent_path or not os.path.exists(latent_path):
+            raise FileNotFoundError(f"File not found at path: {latent_path}.")
+
+        latent_data = None
+        try:
+            latent_data = safetensors.torch.load_file(latent_path, device="cpu")
+        except Exception:
+            try:
+                latent_data = torch.load(latent_path, map_location="cpu", weights_only=False)
+            except Exception as e:
+                raise RuntimeError(f"Failed to load file '{latent_file}'. It's not a valid safetensors or PyTorch file. Error: {e}")
+        
+        samples = None
+        if isinstance(latent_data, dict):
+            if 'samples' in latent_data and torch.is_tensor(latent_data['samples']):
+                samples = latent_data['samples']
+            elif 'latent_tensor' in latent_data and torch.is_tensor(latent_data['latent_tensor']):
+                samples = latent_data['latent_tensor']
+            else:
+                for key, value in latent_data.items():
+                    if torch.is_tensor(value) and value.numel() > 0:
+                        samples = value
+                        break
+        elif torch.is_tensor(latent_data):
+            samples = latent_data
+        
+        if samples is not None:
+            if samples.numel() == 0:
+                raise ValueError(f"The loaded latent file '{latent_file}' is empty or contains an empty tensor.")
+
+            if samples.ndim == 3:
+                samples = samples.unsqueeze(0)
+            
+            if samples.ndim not in [4, 5]:
+                raise ValueError(f"Loaded latent tensor from '{latent_file}' has an unsupported shape: {samples.shape}. Expected a 3D, 4D or 5D tensor.")
+
+            return ({"samples": samples},)
+        else:
+            raise ValueError(f"Could not extract a valid latent tensor from '{latent_file}'. The format may not be recognized.")
 
 class SaveEncryptedImage:
     def __init__(self):
