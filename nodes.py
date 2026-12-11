@@ -149,7 +149,7 @@ def decrypt_all_enc_with_private_key(private_key_path: str, output_dir: str = ".
         print(f'=== decoding {local_file} ...')
         decrypt_file_with_private_key(str(local_file), private_key_path, output_dir)
     return None
-    
+
 # ====== 開始 custom class
 
 class TextConcatNode:

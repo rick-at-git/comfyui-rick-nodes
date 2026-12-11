@@ -1,130 +1,96 @@
-# ComfyUI-Rick-Nodes (End-to-End Media Encryption)
+# ComfyUI Rick Nodes (`comfyui-rick-nodes`)
 
-A custom node suite for **ComfyUI** designed for end-to-end media encryption. Using a hybrid **AES-256-GCM + RSA-2048 (OAEP-SHA256)** encryption scheme, your generated images, videos, and audio are **encoded and encrypted entirely in memory**—ensuring plaintext data never touches the disk. Outputs are saved securely as `.enc` files, making this ideal for protecting privacy and creative assets on cloud servers, rented GPU instances, or shared environments.
+A collection of ComfyUI custom nodes designed for **privacy protection** and **streamlined file transfer**. It features end-to-end, in-memory media encryption (**RSA-2048 + AES-256-GCM**) for images, videos, and audio, alongside advanced latent loaders with frontend drag-and-drop upload support.
 
 ---
 
 ## ✨ Key Features
 
-* **Hybrid Cryptography**: Generates a fresh random `AES-256` key and `12-byte Nonce` for every file to perform high-speed authenticated encryption, then wraps the AES key using your `RSA-2048` public key.
-* **Zero Plaintext Disk Writes**: Images (including ComfyUI workflow metadata), videos, and audio are encoded in memory buffers (`BytesIO`), encrypted immediately, and explicitly dereferenced after saving—leaving zero plaintext residue on the filesystem.
-* **Filename Obfuscation**: The original filename and true extension (e.g., `.png`, `.mp4`, `.flac`) are embedded inside the encrypted payload header. External observers only see `.enc` files, while decryption automatically restores original filenames and formats.
-* **No Frontend Preview Leaks**: Save nodes omit UI preview payloads to prevent sensitive outputs from appearing in the web interface or browser cache.
+* **Zero Plaintext on Disk**: Images, videos, and audio are encoded and encrypted entirely in memory before being written directly as `.enc` files. Plaintext media and frontend preview thumbnails are never saved to disk or displayed in the UI—ideal for protecting generation privacy on cloud GPU platforms (e.g., Modal, RunPod, Google Colab).
+* **Hybrid High-Strength Encryption**: Uses **AES-256-GCM** to encrypt both the media payload and the original filename (hiding the real name and extension), while securing the ephemeral AES key with **RSA-2048 (OAEP-SHA256)**.
+* **Frontend Drag & Drop Upload**: Includes custom JavaScript UI extensions that allow you to upload `.latent`, `.safetensors`, or `.pem` key files directly to your ComfyUI `input` or `output` folders via button click or drag-and-drop.
 
 ---
 
 ## 📦 Installation
 
 1. Navigate to your ComfyUI `custom_nodes` directory:
-   ```bash
-   cd ComfyUI/custom_nodes/
-   ```
-2. Clone this repository (replace with your actual repository URL):
-   ```bash
-   git clone https://github.com/rick-at-git/comfyui-rick-nodes
-   ```
+	```bash
+	cd ComfyUI/custom_nodes/
+	```
+2. Clone this repository:
+	```bash
+	git clone https://github.com/rick-at-git/comfyui-rick-nodes
+	```
 3. Enter the cloned directory and install dependencies using your ComfyUI Python environment:
-   ```bash
-   cd comfyui-rick-nodes
-   pip install -r requirements.txt
-   ```
-   *(Note: If you use ComfyUI Portable on Windows, run `..\..\..\python_embeded\python.exe -m pip install -r requirements.txt` instead.)*
+	```bash
+	cd comfyui-rick-nodes
+	pip install -r requirements.txt
+	```
 4. Restart ComfyUI.
 
 ---
 
-## 🔑 Step 1: Generate an RSA Key Pair
+## 🧩 Node Overview
 
-Before using the encryption nodes, generate an RSA key pair (`public_key.pem` and `private_key.pem`) on your local machine using the built-in helper function:
+### 1. Encryption & Decryption (`comfyui-rick-nodes/Encryption`)
 
-```python
-# Run inside custom_nodes/comfyui-rick-nodes or adjust the import path accordingly
-from nodes import make_AES_256_GCM_keys
+| Display Name | Internal Name | Description |
+| :--- | :--- | :--- |
+| **Encrypt and save image** | `MySaveEncryptedImage` | Encodes `IMAGE` to PNG (preserving ComfyUI workflow metadata) in memory and saves it as an `.enc` file in the `output` folder. |
+| **Encrypt and save video** | `MySaveEncryptedVideo` | Encodes `VIDEO` (`mp4`, `mkv`, `webm`, `mov` with `h264`, `av1`, or `prores`) in memory and saves it as an `.enc` file. |
+| **Encrypt and save audio** | `MySaveEncryptedAudio` | Encodes `AUDIO` via PyAV (`flac`, `mp3`, or `opus`) in memory and saves it as an `.enc` file. |
+| **Decrypt all enc files in output folder** | `MyDecryptAllEnc` | Loads `private_key.pem` from the `output` folder to batch-decrypt all `.enc` files in that directory, restoring original filenames and extensions. Includes a `wait_for` wildcard input to enforce execution order. |
 
-# Generates public_key.pem and private_key.pem in the target directory
-make_AES_256_GCM_keys("./keys")
-```
+### 2. Utilities & Advanced Loaders (`comfyui-rick-nodes/Others`)
 
-### Key Placement
-* **Public Key (`public_key.pem`)**: Upload and place this inside ComfyUI's **`input/`** directory (safe to store on cloud/remote servers).
-* **Private Key (`private_key.pem`)**: **Keep this strictly on your local machine.** Never upload it to a cloud generation server. Only place it in the `output/` folder when decrypting locally (or use the standalone offline script below).
-
----
-
-## 🧩 Nodes Overview
-
-All nodes can be found under the **`comfyui-rick-nodes`** (and `audio`) categories in the ComfyUI node menu:
-
-### 1. Encrypt and save image (`MySaveEncryptedImage`)
-Encodes generated images (with workflow metadata) as PNG in memory and saves them as `.enc` files.
-* **Inputs**:
-  * `images`: Image tensor batch to save.
-  * `filename_prefix`: Output filename prefix (supports ComfyUI formatting tokens like `%date:yyyy-MM-dd%`).
-  * `public_key_path`: Path to `public_key.pem` relative to ComfyUI's `input/` directory (default: `public_key.pem`).
-* **Outputs**: Passes through `images` for downstream chaining.
-
-### 2. Encrypt and save video (`MySaveEncryptedVideo`)
-Encodes video streams in an in-memory buffer and saves them as `.enc` files.
-* **Inputs**:
-  * `video`: Video object to save.
-  * `filename_prefix`: Output filename prefix.
-  * `format`: Container format (`auto`, `mp4`, `mkv`, `webm`, `mov`).
-  * `codec`: Video codec (`auto`, `h264`, `av1`, `prores`).
-  * `public_key_path`: Path to `public_key.pem` relative to ComfyUI's `input/` directory (default: `public_key.pem`).
-* **Outputs**: Passes through `video`.
-
-### 3. Encrypt and save audio (`MySaveEncryptedAudio`)
-Encodes audio in memory via PyAV (`av`, avoiding `torchcodec` dependencies) and saves it as `.enc`.
-* **Inputs**:
-  * `audio`: Audio dictionary (`waveform` and `sample_rate`) to save.
-  * `filename_prefix`: Output filename prefix.
-  * `public_key_path`: Path to `public_key.pem` relative to ComfyUI's `input/` directory (default: `public_key.pem`).
-  * `format`: Audio format prior to encryption (`flac`, `mp3`, `opus`).
-  * `quality`: Bitrate/quality preset (`V0`, `64k` – `320k`; ignored for lossless `flac`).
-* **Outputs**: Passes through `audio`.
-
-### 4. Decrypt all enc files in output folder (`MyDecryptAllEnc`)
-Batch-decrypts all `.enc` files located in the root of ComfyUI's `output/` directory.
-* **Inputs**:
-  * `private_key_path`: Path to `private_key.pem` relative to ComfyUI's `output/` directory (default: `private_key.pem`).
-  * `wait_for` *(optional)*: Wildcard (`*`) input to enforce execution order at the end of a workflow.
+| Display Name | Internal Name | Description |
+| :--- | :--- | :--- |
+| **Generate RSA Keys to output folder** | `MyMakeRSAKeys` | Generates an RSA-2048 key pair (`public_key.pem` and `private_key.pem`) in the `output` folder (auto-incrementing `_1`, `_2`, etc. if files already exist). |
+| **Upload latent to input folder** | `MyLatentLoaderAdvanced_Input` | Adds a button and drag-and-drop support (`< 100MB`) to upload `.latent` or `.safetensors` files (as well as `.pem` keys via drag-and-drop) to the `input` folder and load them as `LATENT`. |
+| **Upload latent to output folder** | `MyLatentLoaderAdvanced_Output` | Adds a button and drag-and-drop support (`< 100MB`) to upload `.latent` or `.safetensors` files to the `output` folder. |
 
 ---
 
-## 💻 Local Offline Decryption (Recommended)
+## 🚀 Standard Workflow (Secure Cloud Generation)
 
-For maximum security, download your `.enc` files from the cloud server to your local machine and decrypt them offline using Python so your private key never leaves your local environment:
+### Step 1: Generate Key Pair (Locally)
+1. Add the **Generate RSA Keys to output folder** node in your local ComfyUI instance and run it.
+2. Retrieve `public_key.pem` and `private_key.pem` from `ComfyUI/output/`.
+3. **Keep `private_key.pem` secure on your local machine**. Never upload your private key to untrusted cloud servers.
 
-```python
-from nodes import decrypt_all_enc_with_private_key
+### Step 2: Encrypt Outputs in the Cloud
+1. Place `public_key.pem` into your cloud ComfyUI `input/` directory (you can drag and drop `public_key.pem` directly onto the **Upload latent to input folder** node to upload it).
+2. Replace your standard save nodes with:
+   * **Encrypt and save image**
+   * **Encrypt and save video**
+   * **Encrypt and save audio**
+3. Verify `public_key_path` is set to `public_key.pem`. When executed, only encrypted `.enc` files will be written to `output/` without generating UI previews.
 
-# Point to your local private key and the folder containing downloaded .enc files
-decrypt_all_enc_with_private_key(
-    private_key_path="path/to/your/private_key.pem",
-    output_dir="path/to/downloaded_enc_files"
-)
-```
+### Step 3: Decrypt Locally
+* **Option A (Via ComfyUI Node)**: Download the `.enc` files to your local `ComfyUI/output/` folder, place `private_key.pem` in the same folder, and run **Decrypt all enc files in output folder**.
+* **Option B (Standalone Python)**: Call `decrypt_all_enc_with_private_key("private_key.pem", "./output")` directly from `nodes.py`.
 
 ---
 
-## 🔒 Binary File Format Specification
+## 🔒 `.enc` Binary File Structure
 
-Each `.enc` file follows this binary layout:
+Each `.enc` file consists of the following sequential binary segments:
 
 ```text
-+-----------------------------------+-----------------------------------+--------------+-----------------------------------+
-
-| Encrypted Key Length (4B, Big-End)| RSA-OAEP Encrypted AES-256 Key    | Nonce (12 B) | AES-256-GCM Encrypted Payload     |
-+-----------------------------------+-----------------------------------+--------------+-----------------------------------+
+[4 bytes: Encrypted AES Key Length (Big-Endian uint32)]
+[N bytes: RSA-OAEP Encrypted AES-256 Key]
+[12 bytes: AES-GCM Random Nonce]
+[Remaining bytes: AES-256-GCM Ciphertext]
+   └── Decrypted Plaintext Layout:
+       [4 bytes: JSON Header Length] + [UTF-8 JSON: {"filename": "..."}] + [Raw Media Bytes]
 ```
-The decrypted **Payload** consists of: `[JSON Header Length (4 bytes)] + [{"filename": "original_name.ext"}] + [Raw Media Bytes]`.
 
 ---
 
-## ⚠️ Important Notes
+## ⚠️ Notes & Caveats
 
-1. **Irrecoverable Data Without Private Key**: Standard asymmetric/symmetric cryptography is used. If you lose `private_key.pem`, encrypted `.enc` files cannot be recovered.
-2. **Directory Scope**: For path-traversal security, `public_key_path` must reside inside ComfyUI's `input/` folder. `DecryptAllEnc` scans only the top-level `output/` directory (`*.enc`) and does not recurse into subdirectories.
+* **Key Safety**: If `private_key.pem` is lost, encrypted `.enc` files **cannot be recovered** by any means.
+* **Developer Note**: `MyLatentLoaderAdvanced_Output` uploads files to the `output` directory via the frontend JS extension, while its Python `load_latent` method currently reads from `get_input_directory()`. Ensure `safetensors.torch` and `time` are imported in `nodes.py` if running in a clean environment.
 
-
-README.MD is generated by AI.
+This README.MD is generated by AI.
