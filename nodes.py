@@ -26,6 +26,10 @@ import numpy as np
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+# make RSA Keys
+import time
+import safetensors.torch
+
 # audio lock
 #import torch.nn.functional as F
 #import torchaudio
@@ -239,10 +243,10 @@ class LatentLoaderAdvanced_ToOutput:
     DESCRIPTION = "Upload the .latent/.safetensors file to your ComfyUI output directory. (filesize <100Mb)"
     
     def load_latent(self, latent_file):
-        input_dir = os.path.abspath(folder_paths.get_input_directory())
-        latent_path = os.path.abspath(os.path.join(input_dir, latent_file))
-        # 加上 os.sep（斜線），確保路徑嚴格位於 input_dir 內部, 防止惡意檔案名'../'等導致目錄遍歷攻擊
-        if not latent_path.startswith(input_dir + os.sep):
+        output_dir  = os.path.abspath(folder_paths.get_output_directory())
+        latent_path = os.path.abspath(os.path.join(output_dir , latent_file))
+        # 加上 os.sep（斜線），確保路徑嚴格位於 output_dir  內部, 防止惡意檔案名'../'等導致目錄遍歷攻擊
+        if not latent_path.startswith(output_dir  + os.sep):
             raise FileNotFoundError(f"Invalid path specified: {latent_file}")
         
         if not latent_path or not os.path.exists(latent_path):
@@ -452,7 +456,7 @@ def encode_audio_to_bytes(
     """使用 ComfyUI 內建的 PyAV (av) 將音訊 Tensor 編碼為指定格式的 bytes，不依賴 torchcodec。"""
     buffer = py_io.BytesIO()
 
-    # 對應容器格式與編碼器
+    _LOG.info('=== 對應容器格式與編碼器 ...')
     container_format = "ogg" if format == "opus" else format
     codec_map = {
         "flac": "flac",
@@ -461,14 +465,14 @@ def encode_audio_to_bytes(
     }
     codec_name = codec_map[format]
 
-    # 設定音訊聲道數與佈局
-    channels = waveform.shape
+    _LOG.info('=== 設定音訊聲道數與佈局 ...')
+    channels = waveform.shape[0]
     layout = "mono" if channels == 1 else "stereo"
 
-    # 將 Tensor 轉為連續的 float32 numpy 陣列，形狀 [Channels, Samples]
+    _LOG.info('=== 將 Tensor 轉為連續的 float32 numpy 陣列，形狀 [Channels, Samples] ...')
     audio_np = waveform.detach().cpu().to(torch.float32).numpy()
 
-    # Opus 僅支援特定採樣率 (48000, 24000, 16000, 12000, 8000)，若不符則調整為 48000
+    _LOG.info('=== Opus 僅支援特定採樣率 (48000, 24000, 16000, 12000, 8000)，若不符則調整為 48000 ...')
     target_sample_rate = sample_rate
     if format == "opus" and sample_rate not in (
         48000,
@@ -484,7 +488,7 @@ def encode_audio_to_bytes(
             codec_name, rate=target_sample_rate, layout=layout
         )
 
-        # 設定音質 / 位元率
+        _LOG.info('=== 設定音質 / 位元率 ...')
         if format == "mp3":
             if quality == "V0":
                 stream.codec_context.qscale = 2
@@ -494,11 +498,11 @@ def encode_audio_to_bytes(
             if quality in ("64k", "96k", "128k", "192k", "320k"):
                 stream.bit_rate = int(quality.replace("k", "000"))
 
-        # 建立 PyAV AudioFrame (fltp = planar float32)
+        _LOG.info('=== 建立 PyAV AudioFrame (fltp = planar float32) ...')
         frame = av.AudioFrame.from_ndarray(audio_np, format="fltp", layout=layout)
         frame.sample_rate = sample_rate
 
-        # 若採樣率不同 (例如 Opus 自動轉 48kHz)，使用 AudioResampler 進行重採樣
+        _LOG.info('=== 若採樣率不同 (例如 Opus 自動轉 48kHz)，使用 AudioResampler 進行重採樣 ...')
         if target_sample_rate != sample_rate:
             resampler = av.AudioResampler(
                 format="fltp", layout=layout, rate=target_sample_rate
@@ -511,7 +515,7 @@ def encode_audio_to_bytes(
             for packet in stream.encode(f):
                 output_container.mux(packet)
 
-        # Flush 編碼器緩衝區
+        _LOG.info('=== Flush 編碼器緩衝區 ...')
         for packet in stream.encode(None):
             output_container.mux(packet)
 
@@ -624,9 +628,7 @@ class SaveEncryptedAudio:
 
         _LOG.info('=== 逐一處理 Batch 中的音訊並呼叫 encrypt_data_with_public_key 加密儲存 ...')
         for batch_number, single_waveform in enumerate(waveform):
-            filename_with_batch_num = filename.replace(
-                "%batch_num%", str(batch_number)
-            )
+            filename_with_batch_num = filename.replace("%batch_num%", str(batch_number))
             base_name = f"{filename_with_batch_num}_{counter:05}_"
 
             _LOG.info('=== 組合包含真實副檔名的原始檔名，寫入加密標頭 ...')
@@ -756,8 +758,11 @@ class SaveEncryptedVideo:
 
         _LOG.info('=== 準備原始檔名與最終 .enc 輸出路徑，並呼叫加密函式')
         ext = Types.VideoContainer.get_extension(format_name)
-        original_filename = f"{filename}_{counter:05}_.{ext}"
-        enc_filename = f"{filename}_{counter:05}_.enc"
+        filename_clean = filename.replace("%batch_num%", "0")
+        original_filename = f"{filename_clean}_{counter:05}_.{ext}"
+        enc_filename = f"{filename_clean}_{counter:05}_.enc"
+        #original_filename = f"{filename}_{counter:05}_.{ext}"
+        #enc_filename = f"{filename}_{counter:05}_.enc"
         output_path = os.path.join(full_output_folder, enc_filename)
 
         encrypt_data_with_public_key(
